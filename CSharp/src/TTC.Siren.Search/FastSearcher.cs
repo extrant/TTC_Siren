@@ -193,6 +193,9 @@ public sealed class FastSearcher
 
     private double Node(int depth, double alpha, double beta, bool maximizing, int aiPlayer, bool isRoot)
     {
+        if (_g.IsChaosOnly)
+            return isRoot ? ChaosRoot(depth, aiPlayer) : ChaosChanceNode(depth, maximizing, aiPlayer);
+
         Stats.NodesSearched++;
         var g = _g;
 
@@ -306,6 +309,139 @@ public sealed class FastSearcher
     }
 
     private double Leaf(int aiPlayer) => _eval.EvaluateState(aiPlayer, _aggressive);
+
+    private double ChaosTerminal(int aiPlayer)
+    {
+        _g.CountCards(out int red, out int blue);
+        int diff = aiPlayer == 0 ? red - blue : blue - red;
+        return diff > 0 ? 50.0 + diff : diff < 0 ? -50.0 + diff : 0.0;
+    }
+
+    /// <summary>
+    /// Root node under Chaos: plays the currently forced (can_use) card(s) and evaluates each reply with Expectiminimax
+    /// (<see cref="ChaosChanceNode"/>), maximizing expected outcome over future random draws for both sides.
+    /// </summary>
+    private double ChaosRoot(int depth, int aiPlayer)
+    {
+        Stats.NodesSearched++;
+        var g = _g;
+        if (CheckStop()) return g.IsGameOver ? ChaosTerminal(aiPlayer) : Leaf(aiPlayer);
+        if (g.IsGameOver) return ChaosTerminal(aiPlayer);
+        if (depth == 0) return Leaf(aiPlayer);
+
+        ulong key = g.ZobristHash;
+        int ttInst = -1, ttCell = 0;
+        if (_tt.TryGet(key, out var hit))
+        {
+            Stats.TtHits++;
+            ttInst = hit.BestInstance;
+            ttCell = hit.BestCell;
+        }
+
+        Span<Move> moves = stackalloc Move[GameState.MaxMoves];
+        int n = g.GenerateMoves(moves);
+        if (n == 0) return Leaf(aiPlayer);
+
+        int first = 0;
+        if (ttInst >= 0)
+        {
+            for (int t = 0; t < n; t++)
+            {
+                if (moves[t].Inst != ttInst || moves[t].Cell != ttCell) continue;
+                Move m = moves[t];
+                for (int j = t; j > 0; j--) moves[j] = moves[j - 1];
+                moves[0] = m;
+                first = 1;
+                break;
+            }
+        }
+        Span<double> scores = stackalloc double[GameState.MaxMoves];
+        OrderMoves(moves.Slice(first), scores, n - first);
+
+        int bestInst = -1, bestCell = 0;
+        double best = double.NegativeInfinity;
+        for (int i = 0; i < n; i++)
+        {
+            if (_stopped) break;
+            Stats.MoveEvaluations++;
+            Move move = moves[i];
+            g.MakeMove(move);
+            double s = ChaosChanceNode(depth - 1, false, aiPlayer);
+            g.UndoMove();
+            if (!_stopped && s > best)
+            {
+                best = s;
+                bestInst = move.Inst;
+                bestCell = move.Cell;
+            }
+        }
+
+        if (bestInst >= 0)
+        {
+            _rootInst = bestInst;
+            _rootCell = bestCell;
+            if (!_stopped)
+                _tt.Store(key, depth, best, Bound.Exact, bestInst, bestCell);
+            return best;
+        }
+        return Leaf(aiPlayer);
+    }
+
+    /// <summary>
+    /// Non-root Chaos chance node: averages uniformly over each remaining card in the side-to-move's hand (sorted by
+    /// canonical instance index so floating-point sums are order-independent across transpositions), taking max/min
+    /// over empty board cells for each forced card.
+    /// </summary>
+    private double ChaosChanceNode(int depth, bool maximizing, int aiPlayer)
+    {
+        Stats.NodesSearched++;
+        var g = _g;
+        if (CheckStop()) return g.IsGameOver ? ChaosTerminal(aiPlayer) : Leaf(aiPlayer);
+        if (g.IsGameOver) return ChaosTerminal(aiPlayer);
+        if (depth == 0) return Leaf(aiPlayer);
+
+        Span<byte> cards = stackalloc byte[GameState.HandCapacity];
+        Span<byte> cells = stackalloc byte[9];
+        int hc = g.GetSortedHandInstances(g.CurrentPlayer, cards);
+        int ec = g.GetEmptyCells(cells);
+        if (hc == 0 || ec == 0) return Leaf(aiPlayer);
+
+        int effDepth = depth > ec ? ec : depth;
+        ulong key = g.ZobristHash;
+        if (_tt.TryGet(key, out var hit))
+        {
+            Stats.TtHits++;
+            if (hit.Depth == effDepth && hit.Bound == Bound.Exact)
+            {
+                Stats.TtCutoffs++;
+                return hit.Score;
+            }
+        }
+
+        double total = 0.0;
+        for (int ci = 0; ci < hc; ci++)
+        {
+            if (_stopped) return Leaf(aiPlayer);
+            byte inst = cards[ci];
+            double cardBest = maximizing ? double.NegativeInfinity : double.PositiveInfinity;
+            for (int ei = 0; ei < ec; ei++)
+            {
+                if (_stopped) return Leaf(aiPlayer);
+                Stats.MoveEvaluations++;
+                g.MakeMove(new Move(inst, cells[ei]));
+                double s = ChaosChanceNode(effDepth - 1, !maximizing, aiPlayer);
+                g.UndoMove();
+                if (_stopped) return Leaf(aiPlayer);
+                if (maximizing ? s > cardBest : s < cardBest) cardBest = s;
+            }
+            total += cardBest;
+        }
+
+        double expected = total / hc;
+        if (!_stopped)
+            _tt.Store(key, effDepth, expected, Bound.Exact, -1, 0);
+        return expected;
+    }
 
     /// <summary>Stable sort by descending <c>evaluate_move</c> score (equal scores keep generation order).</summary>
     private void OrderMoves(Span<Move> moves, Span<double> scores, int n)

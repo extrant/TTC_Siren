@@ -446,6 +446,56 @@ class GameRuleTests(unittest.TestCase):
         self.assertEqual(player_card.owner, 'blue')
         self.assertEqual(state.players[1].hand[0].owner, 'blue')
 
+    def test_order_advances_to_next_slot_after_root_card(self):
+        c1 = Card(5, 5, 5, 5, owner='red', card_id=1, can_use=True)
+        c2 = Card(6, 6, 6, 6, owner='red', card_id=2, can_use=False)
+        c3 = Card(7, 7, 7, 7, owner='red', card_id=3, can_use=False)
+        b1 = Card(4, 4, 4, 4, owner='blue', card_id=10, can_use=True)
+        state = GameState(Board(), [Player('red', [c1, c2, c3]), Player('blue', [b1])], current_player_idx=0, rules=['秩序'])
+
+        self.assertEqual([c.card_id for c in state.players[0].get_playable_cards(state.rules)], [1])
+        r1 = state.make_move(0, 0, c1)
+        r2 = state.make_move(0, 1, b1)
+        self.assertEqual([c.card_id for c in state.players[0].get_playable_cards(state.rules)], [2])
+        state.undo_move(r2)
+        state.undo_move(r1)
+        self.assertEqual([c.card_id for c in state.players[0].get_playable_cards(state.rules)], [1])
+
+    def test_reverse_evaluator_prefers_exposing_low_edges(self):
+        card = Card(9, 1, 1, 9, owner='red', card_id=100)
+        b_tl = Board()
+        b_tl.place_card(0, 0, card.copy())
+        s_tl = GameState(b_tl, [Player('red', []), Player('blue', [])], current_player_idx=1, rules=['逆转'])
+
+        b_br = Board()
+        b_br.place_card(2, 2, card.copy())
+        s_br = GameState(b_br, [Player('red', []), Player('blue', [])], current_player_idx=1, rules=['逆转'])
+
+        self.assertGreater(evaluate_state(s_tl, ai_player_idx=0), evaluate_state(s_br, ai_player_idx=0))
+
+    def test_chaos_expectiminimax_searches_past_depth_two(self):
+        from ai.ai import find_best_move_parallel, SEARCH_STATS
+
+        board = Board()
+        board.place_card(0, 0, Card(6, 5, 5, 6, owner='blue', card_id=1))
+        board.place_card(0, 2, Card(5, 6, 5, 5, owner='blue', card_id=2))
+        board.place_card(2, 0, Card(5, 5, 6, 5, owner='red', card_id=3))
+        board.place_card(2, 2, Card(5, 5, 5, 6, owner='red', card_id=4))
+        my_hand = [
+            Card(4, 1, 8, 8, owner='blue', card_id=336, can_use=True),
+            Card(9, 8, 8, 2, owner='blue', card_id=54, can_use=False),
+            Card(8, 8, 2, 9, owner='blue', card_id=62, can_use=False),
+        ]
+        opp_hand = [
+            Card(7, 7, 3, 3, owner='red', card_id=30, can_use=True),
+            Card(3, 8, 8, 3, owner='red', card_id=31, can_use=True),
+        ]
+        state = GameState(board, [Player('red', opp_hand), Player('blue', my_hand)], current_player_idx=1, rules=['混乱'])
+        move, _ = find_best_move_parallel(state, max_depth=5, max_time=5.0)
+        self.assertIsNotNone(move)
+        self.assertEqual(move[0].card_id, 336)
+        self.assertNotEqual(SEARCH_STATS.best_score_history[1], SEARCH_STATS.best_score_history[4])
+
 
 if __name__ == '__main__':
     unittest.main()

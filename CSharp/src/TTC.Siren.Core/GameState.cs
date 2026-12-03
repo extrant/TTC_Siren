@@ -302,6 +302,9 @@ public sealed class GameState
 
     public bool IsGameOver => _occupied == 0x1FF;
 
+    /// <summary>True when Chaos is active without Order: future turns draw a uniformly random card from hand (Expectiminimax).</summary>
+    public bool IsChaosOnly => (_rules & RuleSet.Chaos) != 0 && (_rules & RuleSet.Order) == 0;
+
     /// <summary>Python <c>get_winner</c>: 0 red, 1 blue, <see cref="NoWinner"/> for draw or unfinished.</summary>
     public int GetWinner()
     {
@@ -311,19 +314,100 @@ public sealed class GameState
     }
 
     /// <summary>
-    /// Python <c>get_available_moves</c>: hand order (filtered by can_use under 秩序/混乱) times row-major empty cells.
+    /// Writes the current hand's card instances sorted ascending by instance index into <paramref name="dst"/>.
+    /// Canonical instance order is invariant to make/undo hand reordering (D-001), keeping Chaos floating-point
+    /// expectation sums bit-identical across transpositions.
+    /// </summary>
+    public int GetSortedHandInstances(int player, Span<byte> dst)
+    {
+        int hc = _handCount[player];
+        int baseIdx = player * HandCapacity;
+        for (int i = 0; i < hc; i++) dst[i] = _hand[baseIdx + i];
+        for (int i = 1; i < hc; i++)
+        {
+            byte key = dst[i];
+            int j = i - 1;
+            while (j >= 0 && dst[j] > key)
+            {
+                dst[j + 1] = dst[j];
+                j--;
+            }
+            dst[j + 1] = key;
+        }
+        return hc;
+    }
+
+    /// <summary>Writes empty board cells (0..8) in row-major order into <paramref name="dst"/>.</summary>
+    public int GetEmptyCells(Span<byte> dst)
+    {
+        int n = 0;
+        for (int cell = 0; cell < 9; cell++)
+        {
+            if ((_occupied >> cell & 1) == 0) dst[n++] = (byte)cell;
+        }
+        return n;
+    }
+
+    /// <summary>
+    /// Python <c>get_available_moves</c>: hand order times row-major empty cells.
+    /// Under 秩序 (Order): plays <c>can_use</c> cards if any remain in hand (root slot 0); once played, advances to the
+    /// remaining hand card with the smallest original instance index (invariant to D-001 hand reordering).
+    /// Under 混乱 (Chaos): plays <c>can_use</c> cards if any remain (the forced root card); if none remain, falls back
+    /// to all remaining hand cards (searchers use Expectiminimax chance nodes at non-root plies).
     /// Returns the number of moves written; <paramref name="dst"/> must hold at least <see cref="MaxMoves"/>.
     /// </summary>
     public int GenerateMoves(Span<Move> dst)
     {
         int p = _current, hc = _handCount[p], n = 0;
-        bool filter = (_rules & (RuleSet.Order | RuleSet.Chaos)) != 0;
+        if (hc == 0) return 0;
+        int baseIdx = p * HandCapacity;
+        bool isOrder = (_rules & RuleSet.Order) != 0;
+        bool isChaos = (_rules & RuleSet.Chaos) != 0;
+
+        if (isOrder || isChaos)
+        {
+            bool anyCanUse = false;
+            for (int slot = 0; slot < hc; slot++)
+            {
+                if (_canUse[_hand[baseIdx + slot]]) { anyCanUse = true; break; }
+            }
+
+            if (anyCanUse)
+            {
+                for (int slot = 0; slot < hc; slot++)
+                {
+                    byte inst = _hand[baseIdx + slot];
+                    if (!_canUse[inst]) continue;
+                    for (int cell = 0; cell < 9; cell++)
+                    {
+                        if ((_occupied >> cell & 1) == 0) dst[n++] = new Move(inst, cell);
+                    }
+                }
+                return n;
+            }
+
+            if (isOrder)
+            {
+                byte nextInst = _hand[baseIdx];
+                for (int slot = 1; slot < hc; slot++)
+                {
+                    byte inst = _hand[baseIdx + slot];
+                    if (inst < nextInst) nextInst = inst;
+                }
+                for (int cell = 0; cell < 9; cell++)
+                {
+                    if ((_occupied >> cell & 1) == 0) dst[n++] = new Move(nextInst, cell);
+                }
+                return n;
+            }
+        }
+
         for (int slot = 0; slot < hc; slot++)
         {
-            if (filter && !_canUse[_hand[p * HandCapacity + slot]]) continue;
+            byte inst = _hand[baseIdx + slot];
             for (int cell = 0; cell < 9; cell++)
             {
-                if ((_occupied >> cell & 1) == 0) dst[n++] = new Move(_hand[p * HandCapacity + slot], cell);
+                if ((_occupied >> cell & 1) == 0) dst[n++] = new Move(inst, cell);
             }
         }
         return n;

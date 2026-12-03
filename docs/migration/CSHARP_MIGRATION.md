@@ -1269,3 +1269,13 @@ if __name__ == '__main__':
 - `Python/`：原服务的全部代码、`data/`、`tests/`（`conftest.py` 把工作目录设为 `Python/`）、`tools/`、`scripts/`（打包脚本与图标）。`CSharp/`：原 `csharp/` 的解决方案，加 `build_engine.bat`。构建输出统一在仓库根目录的 `dist/`。
 - C# 侧只改了定位：`CardDb.LocateDataFile` 也找 `Python/data/`；golden 绑定的源文件路径相对 `Python/`（相对路径与哈希都不变，golden 无需重生成）；`EngineTests`、Bench 的路径。
 - 本节之前的报告、审查与记录中的路径（`csharp/…`、`tools/…`、`data/…`、根目录的脚本）是当时的位置。
+
+### 12.17 混乱 / 秩序 / 逆转语义修复（2026-12-03，`FIXED-BOTH`）
+
+用户明确要求修复混乱、秩序与逆转规则下胜率低的问题，Python 与 C# 同步更新并保持位级一致：
+
+- **秩序 (`Order`) 后续出牌推进（`FIXED-BOTH`）**：`GameState.GenerateMoves` / `Player.get_playable_cards` 在 `Order` 下若当前手牌有 `can_use=True`（根强制牌）则只出该牌；进入子节点手牌全为 `can_use=False` 后不再返回空走法导致 2 层失明，改为按初始规范实例序号（`inst` / `_order_idx`，不受 D-001 `undo_move` 重排影响）选取最小序号的剩余手牌。Python 侧在 `iterative_deepening_search` 入口一次性分配 `_order_idx`，并在 `minimax`/`_solve_endgame_exact` 中通过 `ensure_canonical_order_indices` 避免轮次间覆写。
+- **混乱 (`Chaos`, 不含 `Order`) Expectiminimax（`FIXED-BOTH`）**：`FastSearcher`、`CompatSearcher`、`Python/ai/ai.py` 在混乱根节点按 `can_use` 枚举当前强制牌，在非根节点（`_chaos_chance_node` / `ChaosChanceNode`）按规范实例序号升序遍历行动方剩余手牌并均匀求期望，每张强制牌对所有空格取 max/min，终局使用明确胜负奖励（胜 `+50 + diff` / 平 `0` / 负 `-50 + diff`），Zobrist TT 以 `effDepth = min(depth, emptyCells)` + `Bound.Exact` 存储。`ExactEndgameSolver` 与 `_solve_endgame_exact` 返回类型扩展为 `double`（普通规则仍为精确整数牌差），混乱规则下跑完 Expectiminimax 终局期望（`±10.0 + 0.1 * diff`）。
+- **逆转 (`Reverse`) 位置与暴露面评估修复（`FIXED-BOTH`）**：`Evaluator`（`PlacementEdgeScore`、`EndgameExposurePenalty`、`EvaluateMove`）、`EndgameRobust`（`CornerSafetyRisk`）与 Python 对应函数在 `Reverse` 下将边值按 `11 - value` 镜像，隐藏大数边、暴露小数边。
+- **配牌推荐 (`/api/recommend`, `Python/app.py`)**：修复 `逆转` 选低值卡、`混乱` 奖励三边均衡且按真实随机抽牌序列模拟、`王牌杀手` 偏好 `9` 且规避多余 `10`、`秩序` 优化卡组槽位顺序，并过滤 0 数值占位卡（#474/#475）。
+- **验证**：`dotnet build CSharp/TTC.Siren.sln -c Release` 0 warning / 0 error；`dotnet test`（含 `RulesDifferentialTests`、`SearchDifferentialTests`、`FastSearchTests`、`ZobristTests`、`ZobristSufficiencyTests`、`EndgameDifferentialTests`、`ExactEndgameSolverTests`、`EngineTests`、`ChaosOrderReverseTests`、分配测试：混乱 `FastSearcher` 与 `ExactEndgameSolver` 热路径 **0 字节分配**）全部通过；Python 单元测试 34/34 通过；4 个历史低胜率 NPC 60 局配对 A/B 实测（真实 C# 引擎 + 暗牌）整体胜率 36.7% → 69.2%（不败率 71.7% → 96.7%，败场 68 → 8）。

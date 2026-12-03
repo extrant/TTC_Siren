@@ -64,9 +64,54 @@ internal static class Oracle
         return rootMoves.Count(m => BitConverter.DoubleToInt64Bits(m.Score) == bits);
     }
 
-    /// <summary>Full-width minimax without alpha-beta, ordering or table: an independent check of the oracle itself.</summary>
-    public static double Brute(GameState g, Evaluator eval, int depth, bool maximizing, int ai, bool aggressive, ref long leaves)
+    /// <summary>Full-width minimax / Chaos expectiminimax without alpha-beta, ordering or table: an independent check of the oracle itself.</summary>
+    public static double Brute(GameState g, Evaluator eval, int depth, bool maximizing, int ai, bool aggressive, ref long leaves, bool isRoot = true)
     {
+        if (g.IsChaosOnly)
+        {
+            static double ChaosTerminal(GameState s, int ai)
+            {
+                s.CountCards(out int red, out int blue);
+                int diff = ai == 0 ? red - blue : blue - red;
+                return diff > 0 ? 50.0 + diff : diff < 0 ? -50.0 + diff : 0.0;
+            }
+            if (g.IsGameOver) { leaves++; return ChaosTerminal(g, ai); }
+            if (depth == 0) { leaves++; return eval.EvaluateState(ai, aggressive); }
+            if (isRoot && maximizing && g.CurrentPlayer == ai && g.UndoDepth == 0)
+            {
+                var rMoves = new Move[GameState.MaxMoves];
+                int rn = g.GenerateMoves(rMoves);
+                if (rn == 0) { leaves++; return eval.EvaluateState(ai, aggressive); }
+                double rBest = double.NegativeInfinity;
+                for (int i = 0; i < rn; i++)
+                {
+                    g.MakeMove(rMoves[i]);
+                    double s = Brute(g, eval, depth - 1, false, ai, aggressive, ref leaves, false);
+                    g.UndoMove();
+                    if (s > rBest) rBest = s;
+                }
+                return rBest;
+            }
+            Span<byte> cards = stackalloc byte[GameState.HandCapacity];
+            Span<byte> cells = stackalloc byte[9];
+            int hc = g.GetSortedHandInstances(g.CurrentPlayer, cards);
+            int ec = g.GetEmptyCells(cells);
+            if (hc == 0 || ec == 0) { leaves++; return eval.EvaluateState(ai, aggressive); }
+            double total = 0.0;
+            for (int ci = 0; ci < hc; ci++)
+            {
+                double cardBest = maximizing ? double.NegativeInfinity : double.PositiveInfinity;
+                for (int ei = 0; ei < ec; ei++)
+                {
+                    g.MakeMove(new Move(cards[ci], cells[ei]));
+                    double s = Brute(g, eval, depth - 1, !maximizing, ai, aggressive, ref leaves, false);
+                    g.UndoMove();
+                    if (maximizing ? s > cardBest : s < cardBest) cardBest = s;
+                }
+                total += cardBest;
+            }
+            return total / hc;
+        }
         if (depth == 0 || g.IsGameOver)
         {
             leaves++;
@@ -83,7 +128,7 @@ internal static class Oracle
         for (int i = 0; i < n; i++)
         {
             g.MakeMove(moves[i]);
-            double s = Brute(g, eval, depth - 1, !maximizing, ai, aggressive, ref leaves);
+            double s = Brute(g, eval, depth - 1, !maximizing, ai, aggressive, ref leaves, false);
             g.UndoMove();
             if (maximizing ? s > best : s < best) best = s;
         }

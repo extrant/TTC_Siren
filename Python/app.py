@@ -197,18 +197,40 @@ def _npc_player_deck_legal(deck: Sequence[Card], star_map: Dict[int, int]) -> bo
     return len(deck) == 5 and not _npc_deck_limit_warnings(deck, star_map)
 
 
-def _npc_base_card_score(card: Card, star_map: Dict[int, int]) -> float:
-    """评分原始卡牌强度（不考虑规则适配）。"""
+def _effective_strengths(card: Card, rules: Sequence[str]) -> List[int]:
+    """返回规则视角下的四边强度 [上, 右, 下, 左]（逆转时镜像为 11 - v）。"""
     values = _side_values(card)
-    high_edges = sum(1 for v in values if v >= 8)
-    low_edges = sum(1 for v in values if v <= 3)
-    adjacent_high = any(values[i] >= 8 and values[(i + 1) % 4] >= 8 for i in range(4))
-    return sum(values) * 2.2 + high_edges * 7.0 - low_edges * 3.0 + _card_star(card, star_map) * 3.0 + (6.0 if adjacent_high else 0.0)
+    if "逆转" in rules:
+        return [11 - v for v in values]
+    return values
 
 
-def _npc_rule_card_score(card: Card, rules: Sequence[str]) -> Tuple[float, List[str]]:
+def _npc_base_card_score(card: Card, star_map: Dict[int, int], rules: Sequence[str] = ()) -> float:
+    """评分单卡基础强度（适配逆转与混乱规则）。"""
+    strengths = _effective_strengths(card, rules)
+    is_reverse = "逆转" in rules
+    is_chaos = "混乱" in rules
+    high_edges = sum(1 for v in strengths if v >= 8)
+    low_edges = sum(1 for v in strengths if v <= 3)
+    adjacent_high = any(strengths[i] >= 8 and strengths[(i + 1) % 4] >= 8 for i in range(4))
+    star_bonus = 0.0 if is_reverse else _card_star(card, star_map) * 3.0
+    score = sum(strengths) * 2.2 + high_edges * 7.0 - low_edges * 3.0 + star_bonus + (6.0 if adjacent_high else 0.0)
+    if is_chaos:
+        # 混乱局无法挑时机藏弱边：奖励三向以上均衡高边与更高的次弱边，惩罚双极弱边偏科卡
+        ordered = sorted(strengths)
+        score += ordered[1] * 2.5 + ordered[0] * 1.0
+        if sum(1 for v in strengths if v >= 7) >= 3:
+            score += 8.0
+        if sum(1 for v in strengths if v <= 2) >= 2:
+            score -= 8.0
+    return score
+
+
+def _npc_rule_card_score(card: Card, rules: Sequence[str], npc_cards: Sequence[Card] = ()) -> Tuple[float, List[str]]:
     """评分单卡对特殊规则的适配度。"""
     values = _side_values(card)
+    strengths = _effective_strengths(card, rules)
+    is_reverse = "逆转" in rules
     score = 0.0
     reasons = []
     if "同数" in rules:
@@ -222,16 +244,31 @@ def _npc_rule_card_score(card: Card, rules: Sequence[str]) -> Tuple[float, List[
         score += min(hits * 2.5, 14.0)
         if hits >= 3:
             reasons.append("加算常见和较多")
-    if "逆转" in rules:
-        avg = sum(values) / 4
-        score += 18.0 if avg <= 5 else -14.0 if avg >= 8 else 0.0
-        if avg <= 5:
-            reasons.append("低均值适合逆转")
+    if is_reverse:
+        avg = sum(values) / 4.0
+        low_cnt = sum(1 for v in values if v <= 3)
+        score += low_cnt * 4.5 + (14.0 if avg <= 4.25 else 6.0 if avg <= 5.0 else -12.0 if avg >= 7.0 else 0.0)
+        if low_cnt >= 2 or avg <= 4.5:
+            reasons.append("低边值适配逆转")
     if "王牌杀手" in rules:
-        ace_edges = sum(1 for v in values if v in (1, 10))
-        score += ace_edges * 7.0
-        if ace_edges:
-            reasons.append("含1或A可打王牌杀手")
+        if is_reverse:
+            twos = sum(1 for v in values if v == 2)
+            tens = sum(1 for v in values if v == 10)
+            npc_has_one = (not npc_cards) or any(1 in _side_values(nc) for nc in npc_cards)
+            score += twos * 4.0 + (min(tens, 2) * 3.0 if npc_has_one else 0.0)
+            if twos or (tens and npc_has_one):
+                reasons.append("逆转王牌杀手优势边")
+        else:
+            nines = sum(1 for v in values if v == 9)
+            ones = sum(1 for v in values if v == 1)
+            npc_has_ten = (not npc_cards) or any(10 in _side_values(nc) for nc in npc_cards)
+            score += nines * 4.0 + (min(ones, 2) * 3.0 if npc_has_ten else 0.0)
+            if nines >= 2:
+                reasons.append("高9边免疫王牌杀手")
+            elif ones and npc_has_ten:
+                reasons.append("含1边可克制对方A")
+    if "混乱" in rules and sum(1 for v in strengths if v >= 7) >= 3:
+        reasons.append("多向均衡边抗混乱随机")
     if ("同类强化" in rules or "同类弱化" in rules) and card.card_type:
         score += 5.0
     return score, reasons
@@ -257,18 +294,26 @@ def _npc_deck_heuristic(deck: Sequence[Card], npc_cards: Sequence[Card], rules: 
     """启发式评分候选玩家卡组。"""
     warnings = _npc_deck_limit_warnings(deck, star_map)
     rule_reasons = []
-    base = sum(_npc_base_card_score(c, star_map) for c in deck) / 5
+    base = sum(_npc_base_card_score(c, star_map, rules) for c in deck) / 5
     rule_scores = []
     matchup_scores = []
+    deck_strengths = [_effective_strengths(c, rules) for c in deck]
     for c in deck:
-        rs, reasons = _npc_rule_card_score(c, rules)
+        rs, reasons = _npc_rule_card_score(c, rules, npc_cards)
         rule_scores.append(rs)
         rule_reasons.extend(reasons)
         matchup_scores.append(_npc_matchup_card_score(c, npc_cards, rules))
-    coverage = sum(1 for side in range(4) if max(_side_values(c)[side] for c in deck) >= 8) * 4.0
-    score = base + sum(rule_scores) / 5 + sum(matchup_scores) / 5 + coverage
+    coverage = sum(1 for side in range(4) if max(ds[side] for ds in deck_strengths) >= 8) * 4.0
+    balance_bonus = 0.0
+    if "混乱" in rules:
+        side_strong = [sum(1 for ds in deck_strengths if ds[side] >= 7) for side in range(4)]
+        side_weak = [sum(1 for ds in deck_strengths if ds[side] <= 3) for side in range(4)]
+        balance_bonus = min(side_strong) * 5.0 - sum(max(0, w - 2) * 4.0 for w in side_weak)
+        if min(side_strong) >= 2:
+            rule_reasons.append("混乱四向强边分布均衡")
+    score = base + sum(rule_scores) / 5 + sum(matchup_scores) / 5 + coverage + balance_bonus
     if coverage >= 16:
-        rule_reasons.append("四向都有高边覆盖")
+        rule_reasons.append("四向都有强边覆盖")
     return score, sorted(set(rule_reasons))[:4], warnings
 
 
@@ -282,7 +327,7 @@ def _unique_cards_from_ids(ids: Sequence[int], card_index: Dict[int, Card]) -> T
             continue
         seen.add(cid)
         card = card_index.get(cid)
-        if card:
+        if card and sum(_side_values(card)) > 0:
             cards.append(card)
         else:
             missing.append(cid)
@@ -299,8 +344,8 @@ def _generate_player_candidates(owned: Sequence[Card], npc_cards: Sequence[Card]
     """
     # ── 1. 评分并分桶 ──
     def _score(c: Card) -> float:
-        return (_npc_base_card_score(c, star_map)
-                + _npc_rule_card_score(c, rules)[0]
+        return (_npc_base_card_score(c, star_map, rules)
+                + _npc_rule_card_score(c, rules, npc_cards)[0]
                 + _npc_matchup_card_score(c, npc_cards, rules))
 
     ranked = sorted(owned, key=_score, reverse=True)
@@ -318,10 +363,10 @@ def _generate_player_candidates(owned: Sequence[Card], npc_cards: Sequence[Card]
         else:
             bucket_low.append(c)
 
-    # 每桶取评分最高的若干张（保证每档内仍择优，而非「平衡」）
-    TOP_5  = 5
-    TOP_4  = 10
-    TOP_LOW = 14
+    # 每桶取评分最高的若干张（逆转/混乱下适当扩大低星候选池以涵盖均衡/低边神卡）
+    TOP_5 = 5
+    TOP_4 = 10
+    TOP_LOW = 16 if ("逆转" in rules or "混乱" in rules) else 14
 
     b5  = bucket_5[:TOP_5]
     b4  = bucket_4[:TOP_4]
@@ -355,8 +400,9 @@ def _generate_player_candidates(owned: Sequence[Card], npc_cards: Sequence[Card]
 def _npc_deck_strength(deck: Sequence[Card], rules: Sequence[str], star_map: Dict[int, int]) -> float:
     """排名 NPC 可能五张手牌（不应用玩家限制）。"""
     rule_total = sum(_npc_rule_card_score(c, rules)[0] for c in deck) / 5
-    base_total = sum(_npc_base_card_score(c, star_map) for c in deck) / 5
-    coverage = sum(1 for side in range(4) if max(_side_values(c)[side] for c in deck) >= 8) * 3.0
+    base_total = sum(_npc_base_card_score(c, star_map, rules) for c in deck) / 5
+    deck_strengths = [_effective_strengths(c, rules) for c in deck]
+    coverage = sum(1 for side in range(4) if max(ds[side] for ds in deck_strengths) >= 8) * 3.0
     return base_total + rule_total + coverage
 
 
@@ -364,7 +410,7 @@ def _generate_npc_decks(npc_cards: Sequence[Card], rules: Sequence[str], star_ma
     """生成可能的 NPC 五张上场组合。"""
     if len(npc_cards) < 5:
         return []
-    source = sorted(npc_cards, key=lambda c: _npc_base_card_score(c, star_map) + _npc_rule_card_score(c, rules)[0], reverse=True)
+    source = sorted(npc_cards, key=lambda c: _npc_base_card_score(c, star_map, rules) + _npc_rule_card_score(c, rules)[0], reverse=True)
     source = source[:MAX_NPC_SOURCE_POOL]
     decks = [list(combo) for combo in itertools.combinations(source, 5)]
     decks.sort(key=lambda d: _npc_deck_strength(d, rules, star_map), reverse=True)
@@ -376,24 +422,35 @@ def _copy_deck(deck: Sequence[Card], owner: str) -> List[Card]:
 
 
 def _npc_state_score(state: GameState, my_idx: int, star_map: Dict[int, int]) -> float:
-    """从玩家视角评估模拟棋盘。"""
+    """从玩家视角评估模拟棋盘（感知逆转规则与暴露边安全性）。"""
     red_count, blue_count = state.count_cards()
     score = blue_count - red_count if my_idx == 1 else red_count - blue_count
+    is_reverse = "逆转" in state.rules
     for row in range(3):
         for col in range(3):
             card = state.board.get_card(row, col)
             if not card:
                 continue
             sign = 1 if (my_idx == 1 and card.owner == "blue") or (my_idx == 0 and card.owner == "red") else -1
-            score += sign * _positional_score(row, col) * 0.30
-            score += sign * max(_side_values(card)) * 0.035
-            score += sign * _card_star(card, star_map) * 0.06
+            score += sign * _positional_score(row, col) * 0.25
+            # 评估面向空邻格的暴露边强度（保护弱边、外露强边）
+            dirs = [(-1, 0, "up"), (1, 0, "down"), (0, -1, "left"), (0, 1, "right")]
+            for dr, dc, dname in dirs:
+                nr, nc = row + dr, col + dc
+                if 0 <= nr < 3 and 0 <= nc < 3 and state.board.is_empty(nr, nc):
+                    val = card.get_effective_value(dname, state.rules)
+                    strength = (11 - val) if is_reverse else val
+                    score += sign * (strength - 5.5) * 0.08
     return score
 
 
-def _npc_choose_greedy(state: GameState, my_idx: int, star_map: Dict[int, int]) -> Optional[Tuple[Card, Tuple[int, int]]]:
-    """单层贪心走法选择，用于确定性模拟。"""
-    moves = state.get_available_moves()
+def _npc_choose_greedy(state: GameState, my_idx: int, star_map: Dict[int, int],
+                       forced_card: Optional[Card] = None) -> Optional[Tuple[Card, Tuple[int, int]]]:
+    """单层贪心走法选择（支持混乱/秩序强制指定出牌）。"""
+    if forced_card is not None:
+        moves = [(forced_card, pos) for pos in state.board.available_positions()]
+    else:
+        moves = state.get_available_moves()
     if not moves:
         return None
     maximizing = state.current_player_idx == my_idx
@@ -415,11 +472,21 @@ def _npc_choose_greedy(state: GameState, my_idx: int, star_map: Dict[int, int]) 
 
 
 def _npc_simulate_match(player_deck: Sequence[Card], npc_deck: Sequence[Card], rules: Sequence[str],
-                        star_map: Dict[int, int], player_first: bool) -> float:
-    """运行一局轻量战术模拟并返回归一化分数。"""
+                        star_map: Dict[int, int], player_first: bool,
+                        player_order: Optional[Sequence[int]] = None,
+                        npc_order: Optional[Sequence[int]] = None) -> float:
+    """运行一局轻量战术模拟并返回归一化胜率分（混乱/秩序按强制出牌顺序模拟）。"""
+    p_cards = _copy_deck(player_deck, "blue")
+    n_cards = _copy_deck(npc_deck, "red")
+    if player_order is not None:
+        p_cards = [p_cards[i] for i in player_order]
+    if npc_order is not None:
+        n_cards = [n_cards[i] for i in npc_order]
+
+    is_chaos_or_order = ("混乱" in rules) or ("秩序" in rules)
     state = GameState(
         Board(),
-        [Player("npc", _copy_deck(npc_deck, "red")), Player("player", _copy_deck(player_deck, "blue"))],
+        [Player("npc", n_cards), Player("player", p_cards)],
         current_player_idx=1 if player_first else 0,
         rules=list(rules),
     )
@@ -428,22 +495,40 @@ def _npc_simulate_match(player_deck: Sequence[Card], npc_deck: Sequence[Card], r
     guard = 0
     while not state.is_game_over() and guard < 9:
         guard += 1
-        move = _npc_choose_greedy(state, 1, star_map)
+        cur_hand = state.current_player.hand
+        forced = cur_hand[0] if (is_chaos_or_order and cur_hand) else None
+        move = _npc_choose_greedy(state, 1, star_map, forced_card=forced)
         if move is None:
             break
         card, (row, col) = move
         state.make_move(row, col, card)
-    sc = _npc_state_score(state, 1, star_map)
-    return 100.0 / (1.0 + math.exp(-sc / 3.0))
+
+    red_count, blue_count = state.count_cards()
+    diff = blue_count - red_count
+    win_score = 100.0 if diff > 0 else 50.0 if diff == 0 else 0.0
+    smooth = 100.0 / (1.0 + math.exp(-diff / 2.2))
+    return win_score * 0.70 + smooth * 0.30
 
 
 def _npc_simulation_components(player_deck: Sequence[Card], npc_decks: Sequence[Sequence[Card]],
                                rules: Sequence[str], star_map: Dict[int, int]) -> Dict[str, float]:
-    """对玩家卡组评估所有 NPC 可能手牌。"""
+    """对玩家卡组评估所有 NPC 可能手牌（混乱规则下用确定性随机排列模拟多局随机抽牌）。"""
     scores = []
-    for npc_deck in npc_decks:
-        scores.append(_npc_simulate_match(player_deck, npc_deck, rules, star_map, player_first=True))
-        scores.append(_npc_simulate_match(player_deck, npc_deck, rules, star_map, player_first=False))
+    if "混乱" in rules and "秩序" not in rules:
+        rng = random.Random(20261203)
+        perms_per_deck = 4
+        for npc_deck in npc_decks:
+            for _ in range(perms_per_deck):
+                po = list(range(len(player_deck)))
+                no = list(range(len(npc_deck)))
+                rng.shuffle(po)
+                rng.shuffle(no)
+                scores.append(_npc_simulate_match(player_deck, npc_deck, rules, star_map, True, po, no))
+                scores.append(_npc_simulate_match(player_deck, npc_deck, rules, star_map, False, po, no))
+    else:
+        for npc_deck in npc_decks:
+            scores.append(_npc_simulate_match(player_deck, npc_deck, rules, star_map, player_first=True))
+            scores.append(_npc_simulate_match(player_deck, npc_deck, rules, star_map, player_first=False))
     if not scores:
         return {"average": 0.0, "floor": 0.0, "min": 0.0, "games": 0}
     ordered = sorted(scores)
@@ -499,9 +584,31 @@ def recommend_decks(owned_ids: Sequence[int], npc_ids: Sequence[int], rules=(),
         return {"process": process + ["没有找到符合玩家选卡规则的5张组合"], "results": [], "best": None, "npc_decks": []}
 
     results: List[DeckResult] = []
+    is_chaos = "混乱" in rules and "秩序" not in rules
+    is_order = "秩序" in rules
     for heuristic, heuristic_reasons, deck in candidates:
-        sim = _npc_simulation_components(deck, npc_decks, rules, star_map)
-        final = heuristic * 0.45 + sim["average"] * 0.40 + sim["floor"] * 0.15
+        chosen_deck = list(deck)
+        sim = _npc_simulation_components(chosen_deck, npc_decks, rules, star_map)
+        if is_order:
+            # 秩序规则下槽位顺序就是出牌顺序：对比正序/逆序/交替等排布选出最佳出牌序列
+            by_str = sorted(chosen_deck, key=lambda c: _npc_base_card_score(c, star_map, rules), reverse=True)
+            order_variants = [
+                by_str,
+                list(reversed(by_str)),
+                [by_str[0], by_str[2], by_str[4], by_str[1], by_str[3]],
+                [by_str[4], by_str[1], by_str[3], by_str[0], by_str[2]],
+            ]
+            best_sim = sim
+            for variant in order_variants:
+                vsim = _npc_simulation_components(variant, npc_decks, rules, star_map)
+                if (vsim["average"], vsim["floor"]) > (best_sim["average"], best_sim["floor"]):
+                    best_sim = vsim
+                    chosen_deck = variant
+            sim = best_sim
+        if is_chaos:
+            final = heuristic * 0.35 + sim["average"] * 0.45 + sim["floor"] * 0.20
+        else:
+            final = heuristic * 0.45 + sim["average"] * 0.40 + sim["floor"] * 0.15
         components = {
             "heuristic": round(heuristic, 2),
             "simulation_average": sim["average"],
@@ -513,9 +620,9 @@ def recommend_decks(owned_ids: Sequence[int], npc_ids: Sequence[int], rules=(),
         reasons.append(f"对{len(npc_decks)}组NPC可能上场牌模拟{sim['games']}局")
         if sim["floor"] >= 50:
             reasons.append("低分位仍保持不落后")
-        warnings = _npc_deck_limit_warnings(deck, star_map)
+        warnings = _npc_deck_limit_warnings(chosen_deck, star_map)
         results.append(DeckResult(
-            deck=[_card_to_dict(c, star_map) for c in deck],
+            deck=[_card_to_dict(c, star_map) for c in chosen_deck],
             final_score=round(final, 2),
             components=components,
             reasons=reasons[:6],

@@ -18,13 +18,27 @@ class Player:
 
     def get_playable_cards(self, rules: List[str] = None) -> List[Card]:
         """
-        获取当前可以使用的卡牌列表
-        对于秩序/混乱规则，只返回can_use为True的卡牌
+        获取当前可以使用的卡牌列表：
+        - 秩序：若仍有 can_use=True 的牌则返回它们（根节点队首）；打出后按稳定实例序号推进到下一张顺位手牌。
+        - 混乱：若仍有 can_use=True 的牌则返回它们（根节点强制牌）；否则回退全部剩余手牌（搜索器在非根节点使用 Expectiminimax）。
+        - 其余规则：全部手牌都可用。
         """
-        if rules and ('秩序' in rules or '混乱' in rules):
-            return [card for card in self.hand if card.can_use]
-        else:
-            return list(self.hand)  # 正常情况下所有手牌都可用
+        if not self.hand:
+            return []
+        is_order = bool(rules and '秩序' in rules)
+        is_chaos = bool(rules and '混乱' in rules)
+        if is_order or is_chaos:
+            usable = [card for card in self.hand if card.can_use]
+            if usable:
+                return usable
+            if is_order:
+                next_card = min(
+                    self.hand,
+                    key=lambda c: c._order_idx if getattr(c, '_order_idx', -1) >= 0 else 10**9,
+                )
+                return [next_card]
+            return list(self.hand)
+        return list(self.hand)  # 正常情况下所有手牌都可用
 
     def __repr__(self):
         return f"Player({self.name}, hand={self.hand}, used={self.used_cards})" 

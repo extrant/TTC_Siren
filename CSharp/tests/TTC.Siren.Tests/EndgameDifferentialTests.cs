@@ -237,7 +237,10 @@ public sealed class EndgameDifferentialTests
         int records = 0, rootValues = 0, moveValues = 0, sharedDiffers = 0, memoHits = 0;
         long nodes = 0, makes = 0;
         var emptiesSeen = new int[10];
-        var valueRange = new SortedSet<int>();
+        var valueRange = new SortedSet<double>();
+
+        static double ReadExactVal(JsonElement el) =>
+            el.ValueKind == JsonValueKind.String ? BitConverter.Int64BitsToDouble(SearchGolden.HexBits(el.GetString()!)) : el.GetDouble();
 
         foreach (var doc in EndgameGolden.Records("exact"))
         {
@@ -253,13 +256,15 @@ public sealed class EndgameDifferentialTests
 
                     var g = EndgameGolden.State(rec);
                     var moves = item.GetProperty("moves").EnumerateArray()
-                        .Select(m => (Move: g.MoveFromSlot(m[0].GetInt32() / 9, m[0].GetInt32() % 9), Fresh: m[1].GetInt32(), Shared: m[2].GetInt32())).ToList();
+                        .Select(m => (Move: g.MoveFromSlot(m[0].GetInt32() / 9, m[0].GetInt32() % 9), Fresh: ReadExactVal(m[1]), Shared: ReadExactVal(m[2]))).ToList();
                     var memo = ExactEndgameSolver.CreateMemo();
                     var solver = new ExactEndgameSolver(g, memo);
                     solver.Bind(ai);
 
-                    int root = solver.Value(ai);
-                    Assert.True(item.GetProperty("value").GetInt32() == root, $"{ctx}: root value Python {item.GetProperty("value").GetInt32()}, C# {root}");
+                    double expectedRoot = ReadExactVal(item.GetProperty("value"));
+                    double root = solver.Value(ai);
+                    Assert.True(BitConverter.DoubleToInt64Bits(expectedRoot) == BitConverter.DoubleToInt64Bits(root),
+                        $"{ctx}: root value Python {expectedRoot}, C# {root}");
                     valueRange.Add(root);
                     rootValues++;
 
@@ -267,10 +272,11 @@ public sealed class EndgameDifferentialTests
                     foreach (var (move, fresh, shared) in moves)
                     {
                         g.MakeMove(move);
-                        int value = solver.Value(ai);
+                        double value = solver.Value(ai);
                         g.UndoMove();
-                        Assert.True(fresh == value, $"{ctx} first move {move}: Python (fresh cache) {fresh}, C# {value}");
-                        if (shared != fresh) sharedDiffers++; // Python's shared cache returned a different value: a Python memo bug
+                        Assert.True(BitConverter.DoubleToInt64Bits(fresh) == BitConverter.DoubleToInt64Bits(value),
+                            $"{ctx} first move {move}: Python (fresh cache) {fresh}, C# {value}");
+                        if (BitConverter.DoubleToInt64Bits(shared) != BitConverter.DoubleToInt64Bits(fresh)) sharedDiffers++; // Python's shared cache returned a different value: a Python memo bug
                         moveValues++;
                     }
                     nodes += solver.Nodes;

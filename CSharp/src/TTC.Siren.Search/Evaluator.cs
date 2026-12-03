@@ -135,8 +135,16 @@ public sealed class Evaluator
     {
         int mask = ExposedMask[row * 3 + col];
         double[] exposedTerm = ExposedTerm, hiddenTerm = HiddenTerm; // one static load each (cheap in unoptimised code too)
+        bool reverse = (_g.Rules & RuleSet.Reverse) != 0;
         int up = _g.InstanceEffective(inst, Side.Up), right = _g.InstanceEffective(inst, Side.Right);
         int down = _g.InstanceEffective(inst, Side.Down), left = _g.InstanceEffective(inst, Side.Left);
+        if (reverse)
+        {
+            up = 11 - up;
+            right = 11 - right;
+            down = 11 - down;
+            left = 11 - left;
+        }
         double score = ((mask & 1 << Side.Up) != 0 ? exposedTerm[up] : hiddenTerm[up])
                      + ((mask & 1 << Side.Right) != 0 ? exposedTerm[right] : hiddenTerm[right])
                      + ((mask & 1 << Side.Down) != 0 ? exposedTerm[down] : hiddenTerm[down])
@@ -163,6 +171,7 @@ public sealed class Evaluator
     {
         if (occupied < 5) return 0.0;
 
+        bool reverse = (_g.Rules & RuleSet.Reverse) != 0;
         double q = (occupied - 4) / 4.0;
         double stageWeight = 1.0 + (q > 1.0 ? 1.0 : q);
         double penalty = 0.0;
@@ -176,6 +185,7 @@ public sealed class Evaluator
 
             attackable++;
             int myValue = _g.InstanceEffective(inst, MySide[k]);
+            if (reverse) myValue = 11 - myValue;
             int adj = _g.BoardInstance(nr * 3 + nc);
 
             if (myValue <= 3)
@@ -191,6 +201,7 @@ public sealed class Evaluator
             if (adj >= 0 && _g.InstanceOwner(adj) != myOwner)
             {
                 int oppValue = _g.InstanceEffective(adj, OppSide[k]);
+                if (reverse) oppValue = 11 - oppValue;
                 if (oppValue > myValue) penalty += (oppValue - myValue) * 1.8;
                 else if (oppValue == myValue) penalty += 1.0;
             }
@@ -264,21 +275,34 @@ public sealed class Evaluator
         score += hs > 1000.0 ? 1000.0 : hs;
 
         // 2. star / edge power (display edges: D-003)
+        bool reverse = (g.Rules & RuleSet.Reverse) != 0;
         int star = _star[inst];
         int up = g.InstanceDisplay(inst, Side.Up), down = g.InstanceDisplay(inst, Side.Down);
         int left = g.InstanceDisplay(inst, Side.Left), right = g.InstanceDisplay(inst, Side.Right);
         if (aggressive)
         {
-            int cardPower = up + down + left + right + star * 3;
+            int edgeSum = reverse ? (44 - (up + down + left + right)) : (up + down + left + right);
+            int cardPower = edgeSum + (reverse ? 0 : star * 3);
             score += cardPower * powerWeight;
         }
 
         bool corner = cell is 0 or 2 or 6 or 8;
-        int eights = (up == 8 ? 1 : 0) + (down == 8 ? 1 : 0) + (left == 8 ? 1 : 0) + (right == 8 ? 1 : 0);
-        int nines = (up == 9 ? 1 : 0) + (down == 9 ? 1 : 0) + (left == 9 ? 1 : 0) + (right == 9 ? 1 : 0);
-        if (star == 3 && eights >= 2 && corner) score += 40.0;
-        if (star == 4 && nines >= 2) score += 30.0;
-        if (star == 5 && nines >= 3) score += 50.0;
+        if (reverse)
+        {
+            int strongLow = (up <= 3 ? 1 : 0) + (down <= 3 ? 1 : 0) + (left <= 3 ? 1 : 0) + (right <= 3 ? 1 : 0);
+            int topLow = (up <= 2 ? 1 : 0) + (down <= 2 ? 1 : 0) + (left <= 2 ? 1 : 0) + (right <= 2 ? 1 : 0);
+            if (strongLow >= 2 && corner) score += 40.0;
+            if (topLow >= 2) score += 30.0;
+            if (topLow >= 3) score += 50.0;
+        }
+        else
+        {
+            int eights = (up == 8 ? 1 : 0) + (down == 8 ? 1 : 0) + (left == 8 ? 1 : 0) + (right == 8 ? 1 : 0);
+            int nines = (up == 9 ? 1 : 0) + (down == 9 ? 1 : 0) + (left == 9 ? 1 : 0) + (right == 9 ? 1 : 0);
+            if (star == 3 && eights >= 2 && corner) score += 40.0;
+            if (star == 4 && nines >= 2) score += 30.0;
+            if (star == 5 && nines >= 3) score += 50.0;
+        }
 
         // 3. position
         if (corner) score += 15.0;
