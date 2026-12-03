@@ -540,8 +540,18 @@ def _endgame_state_key(state):
 
     return (state.current_player_idx, tuple(board_key), tuple(hand_key), tuple(state.rules))
 
+def _chaos_exact_score(state, ai_player_idx):
+    """混乱残局终局精确分：胜 (+10 + 0.1*diff) > 平 (0) > 负 (-10 + 0.1*diff)。"""
+    diff = _endgame_score(state, ai_player_idx)
+    if diff > 0:
+        return 10.0 + 0.1 * diff
+    if diff < 0:
+        return -10.0 + 0.1 * diff
+    return 0.0
+
+
 def _solve_endgame_exact(state, ai_player_idx, cache=None):
-    """对空位很少的残局做完整 Minimax 终局搜索。
+    """对空位很少的残局做完整 Minimax / 混乱 Expectiminimax 终局搜索。
 
     Args:
         state: 当前局面，会在搜索中原地落子并撤销。
@@ -549,10 +559,48 @@ def _solve_endgame_exact(state, ai_player_idx, cache=None):
         cache: 本次信息集搜索的局面缓存。
 
     Returns:
-        AI 视角终局牌数差；正数更好，负数更差。
+        AI 视角终局分（普通规则为牌数差 int，混乱规则为期望胜负分 float）；正数更好，负数更差。
     """
     if cache is None:
         cache = {}
+    if not state.move_history:
+        state.ensure_canonical_order_indices()
+
+    if state.is_chaos_only():
+        if state.is_game_over():
+            return _chaos_exact_score(state, ai_player_idx)
+        key = _endgame_state_key(state)
+        if key in cache:
+            return cache[key]
+        cards = state.get_sorted_hand_cards(state.current_player_idx)
+        empty_cells = state.board.available_positions()
+        if not cards or not empty_cells:
+            score = _chaos_exact_score(state, ai_player_idx)
+            cache[key] = score
+            return score
+        maximizing = state.current_player_idx == ai_player_idx
+        total = 0.0
+        for card in cards:
+            card_best = float('-inf') if maximizing else float('inf')
+            for row, col in empty_cells:
+                move_record = state.make_move(row, col, card)
+                if move_record is None:
+                    continue
+                try:
+                    v = _solve_endgame_exact(state, ai_player_idx, cache)
+                finally:
+                    state.undo_move(move_record)
+                if maximizing:
+                    if v > card_best:
+                        card_best = v
+                else:
+                    if v < card_best:
+                        card_best = v
+            total += card_best
+        expected = total / len(cards)
+        cache[key] = expected
+        return expected
+
     if state.is_game_over():
         return _endgame_score(state, ai_player_idx)
 
@@ -629,6 +677,7 @@ def _evaluate_endgame_move_robustly(base_state, move, scenario_states, ai_player
             progress_reporter.on_endgame_node(move_index, move_count, scenario_index, scenario_count)
         scenario_eval = evaluate_state(scenario, ai_player_idx)
         scenario_after = scenario.copy()
+        scenario_after.assign_canonical_order_indices()
         scenario_card = next((c for c in scenario_after.current_player.hand if c.card_id == card.card_id), None)
         if scenario_card is None:
             continue
@@ -738,6 +787,7 @@ def _calculate_corner_safety_risk(card, row, col, board_state, rules):
     if occupied < 5:
         return 0.0
 
+    is_reverse = bool(rules and '逆转' in rules)
     stage_weight = 1.0 + min((occupied - 4) / 4.0, 1.0)
     risk = 0.0
     attackable_sides = 0
@@ -756,6 +806,8 @@ def _calculate_corner_safety_risk(card, row, col, board_state, rules):
 
         attackable_sides += 1
         my_value = card.get_effective_value(my_dir, rules or [])
+        if is_reverse:
+            my_value = 11 - my_value
         if my_value <= 3:
             weak_sides += 1
             risk += (4 - my_value) * 2.2
@@ -765,6 +817,8 @@ def _calculate_corner_safety_risk(card, row, col, board_state, rules):
         adj_card = board_state.get_card(nr, nc) if board_state else None
         if adj_card and adj_card.owner != card.owner:
             opp_value = adj_card.get_effective_value(opp_dir, rules or [])
+            if is_reverse:
+                opp_value = 11 - opp_value
             if opp_value > my_value:
                 risk += (opp_value - my_value) * 1.5
             elif opp_value == my_value:

@@ -160,10 +160,13 @@ def _calculate_placement_edge_score(card, row: int, col: int, rules: List[str]) 
     """
     exposed = set(_exposed_directions(row, col))
     hidden = {"up", "right", "down", "left"} - exposed
+    is_reverse = '逆转' in rules
     score = 0.0
 
     for direction in exposed:
         value = card.get_effective_value(direction, rules)
+        if is_reverse:
+            value = 11 - value
         if value >= 8:
             score += (value - 7) * 3.0
         elif value <= 3:
@@ -173,13 +176,18 @@ def _calculate_placement_edge_score(card, row: int, col: int, rules: List[str]) 
 
     for direction in hidden:
         value = card.get_effective_value(direction, rules)
+        if is_reverse:
+            value = 11 - value
         if value <= 3:
             score += (4 - value) * 2.5
         elif value >= 8:
             score -= (value - 7) * 2.0
 
     if len(exposed) == 2:
-        exposed_values = [card.get_effective_value(direction, rules) for direction in exposed]
+        exposed_values = [
+            (11 - card.get_effective_value(direction, rules)) if is_reverse else card.get_effective_value(direction, rules)
+            for direction in exposed
+        ]
         if all(value >= 8 for value in exposed_values):
             score += 8.0
         if any(value <= 3 for value in exposed_values):
@@ -194,6 +202,7 @@ def _calculate_endgame_exposure_penalty(card, row: int, col: int, state: GameSta
     if occupied < 5:
         return 0.0
 
+    is_reverse = '逆转' in state.rules
     stage_weight = 1.0 + min((occupied - 4) / 4.0, 1.0)
     penalty = 0.0
     directions = [(-1, 0, 'up', 'down'), (1, 0, 'down', 'up'),
@@ -209,6 +218,8 @@ def _calculate_endgame_exposure_penalty(card, row: int, col: int, state: GameSta
 
         attackable_sides += 1
         my_value = card.get_effective_value(my_dir, state.rules)
+        if is_reverse:
+            my_value = 11 - my_value
         adj_card = state.board.get_card(nr, nc)
 
         if my_value <= 3:
@@ -219,6 +230,8 @@ def _calculate_endgame_exposure_penalty(card, row: int, col: int, state: GameSta
 
         if adj_card and adj_card.owner != card.owner:
             opp_value = adj_card.get_effective_value(opp_dir, state.rules)
+            if is_reverse:
+                opp_value = 11 - opp_value
             if opp_value > my_value:
                 penalty += (opp_value - my_value) * 1.8
             elif opp_value == my_value:
@@ -363,18 +376,30 @@ def evaluate_move(move: Tuple, state: GameState, history_table: Dict, aggressive
     if hasattr(card, 'card_id'):
         star = get_card_star_map().get(card.card_id, 0)
         
+    is_reverse = '逆转' in state.rules
     card_edges = [card.up, card.down, card.left, card.right]
     if aggressive:
-        card_power = sum(card_edges) + (star or 0) * 3
+        edge_sum = (44 - sum(card_edges)) if is_reverse else sum(card_edges)
+        card_power = edge_sum + (0 if is_reverse else (star or 0) * 3)
         score += card_power * power_weight
-    
-    # 高星级卡牌在角落的评估
-    if star == 3 and card_edges.count(8) >= 2 and (row, col) in [(0,0),(0,2),(2,0),(2,2)]:
-        score += 40.0  # 三星双8角落
-    if star == 4 and card_edges.count(9) >= 2:
-        score += 30.0  # 四星双9
-    if star == 5 and card_edges.count(9) >= 3:
-        score += 50.0  # 五星三9
+
+    # 高星级卡牌在角落的评估（逆转规则下看低数值边）
+    if is_reverse:
+        strong_low = sum(1 for v in card_edges if v <= 3)
+        top_low = sum(1 for v in card_edges if v <= 2)
+        if strong_low >= 2 and (row, col) in [(0,0),(0,2),(2,0),(2,2)]:
+            score += 40.0
+        if top_low >= 2:
+            score += 30.0
+        if top_low >= 3:
+            score += 50.0
+    else:
+        if star == 3 and card_edges.count(8) >= 2 and (row, col) in [(0,0),(0,2),(2,0),(2,2)]:
+            score += 40.0  # 三星双8角落
+        if star == 4 and card_edges.count(9) >= 2:
+            score += 30.0  # 四星双9
+        if star == 5 and card_edges.count(9) >= 3:
+            score += 50.0  # 五星三9
         
     # 3. 位置评估 (权重 1.5)
     if (row, col) in [(0,0), (0,2), (2,0), (2,2)]:
@@ -440,12 +465,162 @@ def is_time_up() -> bool:
     """检查是否超时"""
     return time.time() - START_TIME > TIME_LIMIT
 
+def _chaos_terminal_score(state: GameState, ai_player_idx: int) -> float:
+    """混乱规则终局精确胜负分：胜 (+50 + diff) > 平 (0) > 负 (-50 + diff)。"""
+    red_count, blue_count = state.count_cards()
+    diff = (red_count - blue_count) if ai_player_idx == 0 else (blue_count - red_count)
+    if diff > 0:
+        return 50.0 + diff
+    if diff < 0:
+        return -50.0 + diff
+    return 0.0
+
+
+def _chaos_chance_node(state: GameState, depth: int, maximizing: bool, ai_player_idx: int,
+                       progress_callback: Callable = None, aggressive: bool = False) -> float:
+    """混乱规则非根节点：对当前行动方剩余手牌按稳定序号等概率取期望，每张强制牌取最优落点。"""
+    global SEARCH_STATS, PROGRESS_LAST_TIME
+    SEARCH_STATS.nodes_searched += 1
+
+    if progress_callback:
+        now = time.time()
+        if now - PROGRESS_LAST_TIME >= PROGRESS_INTERVAL:
+            PROGRESS_LAST_TIME = now
+            progress_callback({
+                'phase': 'searching',
+                'depth': SEARCH_STATS.depth_completed + 1,
+                'max_depth': depth,
+                'best_move': None,
+                'best_score': 0.0,
+                'nodes_searched': SEARCH_STATS.nodes_searched,
+                'time_elapsed': time.time() - START_TIME,
+                'time_remaining': TIME_LIMIT - (time.time() - START_TIME),
+                'stats': SEARCH_STATS.get_summary()
+            })
+
+    if is_time_up():
+        return _chaos_terminal_score(state, ai_player_idx) if state.is_game_over() else evaluate_state(state, ai_player_idx, aggressive)
+    if state.is_game_over():
+        return _chaos_terminal_score(state, ai_player_idx)
+    if depth == 0:
+        return evaluate_state(state, ai_player_idx, aggressive)
+
+    cards = state.get_sorted_hand_cards(state.current_player_idx)
+    empty_cells = state.board.available_positions()
+    if not cards or not empty_cells:
+        return evaluate_state(state, ai_player_idx, aggressive)
+
+    eff_depth = len(empty_cells) if depth > len(empty_cells) else depth
+    state_hash = get_state_hash(state)
+    if state_hash in TRANSPOSITION_TABLE:
+        SEARCH_STATS.tt_hits += 1
+        tt_entry = TRANSPOSITION_TABLE[state_hash]
+        if tt_entry['depth'] == eff_depth:
+            SEARCH_STATS.tt_cutoffs += 1
+            return float(tt_entry['score'])
+
+    total = 0.0
+    for card in cards:
+        if is_time_up():
+            return evaluate_state(state, ai_player_idx, aggressive)
+        card_best = float('-inf') if maximizing else float('inf')
+        for row, col in empty_cells:
+            if is_time_up():
+                return evaluate_state(state, ai_player_idx, aggressive)
+            SEARCH_STATS.move_evaluations += 1
+            move_record = state.make_move(row, col, card)
+            if move_record is None:
+                continue
+            try:
+                s = _chaos_chance_node(state, eff_depth - 1, not maximizing, ai_player_idx, progress_callback, aggressive)
+            finally:
+                state.undo_move(move_record)
+            if is_time_up():
+                return evaluate_state(state, ai_player_idx, aggressive)
+            if maximizing:
+                if s > card_best:
+                    card_best = s
+            else:
+                if s < card_best:
+                    card_best = s
+        total += card_best
+
+    expected = total / len(cards)
+    if not is_time_up():
+        TRANSPOSITION_TABLE[state_hash] = {
+            'depth': eff_depth,
+            'score': float(expected),
+            'move': None
+        }
+    return expected
+
+
+def _chaos_root(state: GameState, depth: int, ai_player_idx: int, history_table: Dict,
+                path: List, progress_callback: Callable = None, aggressive: bool = False) -> SearchResult:
+    """混乱规则根节点：按当前强制牌 (can_use) 遍历空格，用 Expectiminimax 评估每步。"""
+    global SEARCH_STATS
+    SEARCH_STATS.nodes_searched += 1
+
+    if is_time_up():
+        score = _chaos_terminal_score(state, ai_player_idx) if state.is_game_over() else evaluate_state(state, ai_player_idx, aggressive)
+        return SearchResult(score, None, path)
+    if state.is_game_over():
+        return SearchResult(_chaos_terminal_score(state, ai_player_idx), None, path)
+    if depth == 0:
+        return SearchResult(evaluate_state(state, ai_player_idx, aggressive), None, path)
+
+    current_player = state.players[state.current_player_idx]
+    playable_cards = current_player.get_playable_cards(state.rules)
+    moves = [(card, pos) for card in playable_cards for pos in state.board.available_positions()]
+    if not moves:
+        return SearchResult(evaluate_state(state, ai_player_idx, aggressive), None, path)
+
+    moves = order_moves(moves, state, history_table, aggressive)
+    best_move = None
+    best_score = float('-inf')
+    moves_evaluated = 0
+    for move in moves:
+        if is_time_up():
+            break
+        moves_evaluated += 1
+        SEARCH_STATS.move_evaluations += 1
+        card, (row, col) = move
+        move_record = state.make_move(row, col, card)
+        if move_record is None:
+            continue
+        try:
+            s = _chaos_chance_node(state, depth - 1, False, ai_player_idx, progress_callback, aggressive)
+        finally:
+            state.undo_move(move_record)
+        if not is_time_up() and s > best_score:
+            best_score = s
+            best_move = move
+
+    if best_move is None:
+        return SearchResult(evaluate_state(state, ai_player_idx, aggressive), None, path)
+    return SearchResult(best_score, best_move, path + [best_move], {'branching_factor': moves_evaluated})
+
+
 def minimax(state: GameState, depth: int, alpha: float, beta: float, maximizing: bool, 
            ai_player_idx: int, verbose: bool = False, is_root: bool = False, 
            history_table: Dict = None, path: List = None, progress_callback: Callable = None,
            aggressive: bool = False) -> SearchResult:
     """改进的极小极大搜索，使用make_move/undo_move机制避免深拷贝"""
     global SEARCH_STATS, PROGRESS_LAST_TIME
+    if is_root and not state.move_history:
+        state.ensure_canonical_order_indices()
+
+    if path is None:
+        path = []
+    if history_table is None:
+        history_table = {}
+
+    if state.is_chaos_only():
+        if is_root and maximizing and state.current_player_idx == ai_player_idx:
+            return _chaos_root(state, depth, ai_player_idx, history_table, path, progress_callback, aggressive)
+        score = _chaos_chance_node(state, depth, maximizing, ai_player_idx, progress_callback, aggressive)
+        return SearchResult(score, None, path)
+
     SEARCH_STATS.nodes_searched += 1
 
     if progress_callback:
@@ -615,6 +790,7 @@ def iterative_deepening_search(state: GameState, max_time: float, verbose: bool 
     
     # 重置搜索统计
     SEARCH_STATS.reset()
+    state.assign_canonical_order_indices()
     
     history_table = {}
     best_move = None

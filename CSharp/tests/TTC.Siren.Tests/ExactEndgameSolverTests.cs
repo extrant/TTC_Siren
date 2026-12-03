@@ -11,13 +11,42 @@ public sealed class ExactEndgameSolverTests
     public ExactEndgameSolverTests(ITestOutputHelper output) => _output = output;
 
     /// <summary>Plain recursion with no memo at all: an oracle for the memoised solver that shares nothing with it.</summary>
-    private static int Brute(GameState g, int ai, ref long nodes)
+    private static double Brute(GameState g, int ai, ref long nodes)
     {
         nodes++;
         static int Score(GameState s, int ai)
         {
             s.CountCards(out int red, out int blue);
             return ai == 0 ? red - blue : blue - red;
+        }
+        if (g.IsChaosOnly)
+        {
+            static double ChaosScore(GameState s, int ai)
+            {
+                int d = Score(s, ai);
+                return d > 0 ? 10.0 + 0.1 * d : d < 0 ? -10.0 + 0.1 * d : 0.0;
+            }
+            if (g.IsGameOver) return ChaosScore(g, ai);
+            Span<byte> cards = stackalloc byte[GameState.HandCapacity];
+            Span<byte> cells = stackalloc byte[9];
+            int hc = g.GetSortedHandInstances(g.CurrentPlayer, cards);
+            int ec = g.GetEmptyCells(cells);
+            if (hc == 0 || ec == 0) return ChaosScore(g, ai);
+            bool max = g.CurrentPlayer == ai;
+            double total = 0.0;
+            for (int ci = 0; ci < hc; ci++)
+            {
+                double cardBest = max ? double.NegativeInfinity : double.PositiveInfinity;
+                for (int ei = 0; ei < ec; ei++)
+                {
+                    g.MakeMove(new Move(cards[ci], cells[ei]));
+                    double v = Brute(g, ai, ref nodes);
+                    g.UndoMove();
+                    if (max ? v > cardBest : v < cardBest) cardBest = v;
+                }
+                total += cardBest;
+            }
+            return total / hc;
         }
         if (g.IsGameOver) return Score(g, ai);
         var moves = new Move[GameState.MaxMoves];
@@ -28,7 +57,7 @@ public sealed class ExactEndgameSolverTests
         for (int i = 0; i < n; i++)
         {
             g.MakeMove(moves[i]);
-            int v = Brute(g, ai, ref nodes);
+            int v = (int)Brute(g, ai, ref nodes);
             g.UndoMove();
             if (maximizing ? v > best : v < best) best = v;
         }
@@ -46,11 +75,12 @@ public sealed class ExactEndgameSolverTests
             for (int ai = 0; ai < 2; ai++)
             {
                 long n = 0;
-                int expected = Brute(g, ai, ref n);
+                double expected = Brute(g, ai, ref n);
                 var solver = new ExactEndgameSolver(g, ExactEndgameSolver.CreateMemo());
                 solver.Bind(ai);
-                int actual = solver.Value(ai);
-                Assert.True(expected == actual, $"{label} ai={ai}: memo-free {expected}, memoised {actual}");
+                double actual = solver.Value(ai);
+                Assert.True(BitConverter.DoubleToInt64Bits(expected) == BitConverter.DoubleToInt64Bits(actual),
+                    $"{label} ai={ai}: memo-free {expected}, memoised {actual}");
                 Assert.Equal(0, g.UndoDepth);
                 bruteNodes += n;
                 solverNodes += solver.Nodes;

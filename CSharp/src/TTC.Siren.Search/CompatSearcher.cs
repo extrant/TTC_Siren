@@ -159,7 +159,8 @@ public sealed class CompatSearcher
         int rootUndo = _g.UndoDepth;
         try
         {
-            return Node(depth, double.NegativeInfinity, double.PositiveInfinity, maximizing, aiPlayer);
+            bool isRoot = maximizing && _g.CurrentPlayer == aiPlayer;
+            return Node(depth, double.NegativeInfinity, double.PositiveInfinity, maximizing, aiPlayer, isRoot);
         }
         finally
         {
@@ -190,7 +191,7 @@ public sealed class CompatSearcher
             while (!IsTimeUp() && depth <= maxDepth)
             {
                 long nodesBefore = Stats.NodesSearched;
-                var result = Node(depth, double.NegativeInfinity, double.PositiveInfinity, true, _g.CurrentPlayer);
+                var result = Node(depth, double.NegativeInfinity, double.PositiveInfinity, true, _g.CurrentPlayer, isRoot: true);
                 long nodesThisDepth = Stats.NodesSearched - nodesBefore;
 
                 if (IsTimeUp() && depth > 1) break; // the unfinished iteration is discarded
@@ -245,8 +246,11 @@ public sealed class CompatSearcher
 
     // ------------------------------------------------------------------ minimax
 
-    private SearchResult Node(int depth, double alpha, double beta, bool maximizing, int aiPlayer)
+    private SearchResult Node(int depth, double alpha, double beta, bool maximizing, int aiPlayer, bool isRoot = false)
     {
+        if (_g.IsChaosOnly)
+            return isRoot ? ChaosRoot(depth, aiPlayer) : new SearchResult(ChaosChanceNode(depth, maximizing, aiPlayer), -1, 0);
+
         Stats.NodesSearched++;
         var g = _g;
 
@@ -287,7 +291,7 @@ public sealed class CompatSearcher
             Move move = moves[i]; // names a card instance: valid however D-001 has reordered the hand since generation
             int inst = move.Inst;
             g.MakeMove(move);
-            var child = Node(depth - 1, alpha, beta, !maximizing, aiPlayer);
+            var child = Node(depth - 1, alpha, beta, !maximizing, aiPlayer, false);
             g.UndoMove();
 
             double s = child.Score;
@@ -323,6 +327,105 @@ public sealed class CompatSearcher
         // Written on every exit of the loop, including time-up and cutoffs, and always overwriting (D-006).
         if (useTt) _tt.Store(h1, h2, depth, best, bestInst, bestCell);
         return new SearchResult(best, bestInst, bestCell);
+    }
+
+    private double ChaosTerminal(int aiPlayer)
+    {
+        _g.CountCards(out int red, out int blue);
+        int diff = aiPlayer == 0 ? red - blue : blue - red;
+        return diff > 0 ? 50.0 + diff : diff < 0 ? -50.0 + diff : 0.0;
+    }
+
+    private SearchResult ChaosRoot(int depth, int aiPlayer)
+    {
+        Stats.NodesSearched++;
+        var g = _g;
+        if (IsTimeUp()) return new SearchResult(g.IsGameOver ? ChaosTerminal(aiPlayer) : _eval.EvaluateState(aiPlayer, _aggressive), -1, 0);
+        if (g.IsGameOver) return new SearchResult(ChaosTerminal(aiPlayer), -1, 0);
+        if (depth == 0) return Leaf(aiPlayer);
+
+        Span<Move> moves = stackalloc Move[GameState.MaxMoves];
+        int n = g.GenerateMoves(moves);
+        if (n == 0) return Leaf(aiPlayer);
+
+        Span<double> scores = stackalloc double[GameState.MaxMoves];
+        OrderMoves(moves, scores, n);
+
+        int bestInst = -1, bestCell = 0;
+        double best = double.NegativeInfinity;
+        for (int i = 0; i < n; i++)
+        {
+            if (IsTimeUp()) break;
+            Stats.MoveEvaluations++;
+            Move move = moves[i];
+            int inst = move.Inst;
+            g.MakeMove(move);
+            double s = ChaosChanceNode(depth - 1, false, aiPlayer);
+            g.UndoMove();
+            if (!IsTimeUp() && s > best)
+            {
+                best = s;
+                bestInst = inst;
+                bestCell = move.Cell;
+            }
+        }
+
+        return bestInst >= 0 ? new SearchResult(best, bestInst, bestCell) : Leaf(aiPlayer);
+    }
+
+    private double ChaosChanceNode(int depth, bool maximizing, int aiPlayer)
+    {
+        Stats.NodesSearched++;
+        var g = _g;
+        if (IsTimeUp()) return g.IsGameOver ? ChaosTerminal(aiPlayer) : _eval.EvaluateState(aiPlayer, _aggressive);
+        if (g.IsGameOver) return ChaosTerminal(aiPlayer);
+        if (depth == 0) return _eval.EvaluateState(aiPlayer, _aggressive);
+
+        Span<byte> cards = stackalloc byte[GameState.HandCapacity];
+        Span<byte> cells = stackalloc byte[9];
+        int hc = g.GetSortedHandInstances(g.CurrentPlayer, cards);
+        int ec = g.GetEmptyCells(cells);
+        if (hc == 0 || ec == 0) return _eval.EvaluateState(aiPlayer, _aggressive);
+
+        int effDepth = depth > ec ? ec : depth;
+        ulong h1 = 0, h2 = 0;
+        bool useTt = UseTranspositionTable;
+        if (useTt)
+        {
+            PythonStateKey.Compute(g, out h1, out h2);
+            if (_tt.TryGet(h1, h2, out var hit))
+            {
+                Stats.TtHits++;
+                if (hit.Depth == effDepth)
+                {
+                    Stats.TtCutoffs++;
+                    return hit.Score;
+                }
+            }
+        }
+
+        double total = 0.0;
+        for (int ci = 0; ci < hc; ci++)
+        {
+            if (IsTimeUp()) return _eval.EvaluateState(aiPlayer, _aggressive);
+            byte inst = cards[ci];
+            double cardBest = maximizing ? double.NegativeInfinity : double.PositiveInfinity;
+            for (int ei = 0; ei < ec; ei++)
+            {
+                if (IsTimeUp()) return _eval.EvaluateState(aiPlayer, _aggressive);
+                Stats.MoveEvaluations++;
+                g.MakeMove(new Move(inst, cells[ei]));
+                double s = ChaosChanceNode(effDepth - 1, !maximizing, aiPlayer);
+                g.UndoMove();
+                if (IsTimeUp()) return _eval.EvaluateState(aiPlayer, _aggressive);
+                if (maximizing ? s > cardBest : s < cardBest) cardBest = s;
+            }
+            total += cardBest;
+        }
+
+        double expected = total / hc;
+        if (useTt && !IsTimeUp()) _tt.Store(h1, h2, effDepth, expected, -1, 0);
+        return expected;
     }
 
     private SearchResult Leaf(int aiPlayer) => new(_eval.EvaluateState(aiPlayer, _aggressive), -1, 0);

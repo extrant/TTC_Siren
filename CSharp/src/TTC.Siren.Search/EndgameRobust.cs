@@ -61,6 +61,7 @@ public static class EndgameRobust
         if (occupied < 5) return 0.0;
 
         int row = move.Row, col = move.Col, inst = move.Inst;
+        bool reverse = (g.Rules & RuleSet.Reverse) != 0;
         double stageWeight = 1.0 + Math.Min((occupied - 4) / 4.0, 1.0);
         double risk = 0.0;
         int attackable = 0, weak = 0;
@@ -73,6 +74,7 @@ public static class EndgameRobust
 
             attackable++;
             int myValue = g.InstanceEffective(inst, MySide[k]);
+            if (reverse) myValue = 11 - myValue;
             if (myValue <= 3)
             {
                 weak++;
@@ -87,6 +89,7 @@ public static class EndgameRobust
             if (adj >= 0 && g.InstanceOwner(adj) != myOwner)
             {
                 int oppValue = g.InstanceEffective(adj, OppSide[k]);
+                if (reverse) oppValue = 11 - oppValue;
                 if (oppValue > myValue) risk += (oppValue - myValue) * 1.5;
                 else if (oppValue == myValue) risk += 1.0;
             }
@@ -176,11 +179,11 @@ public static class EndgameRobust
             cardIds[i] = baseState.InstanceId(moves[i].Inst);
         }
 
-        var exactScores = new List<int>[n];
+        var exactScores = new List<double>[n];
         var heuristicScores = new List<double>[n];
         for (int i = 0; i < n; i++)
         {
-            exactScores[i] = new List<int>();
+            exactScores[i] = new List<double>();
             heuristicScores[i] = new List<double>();
         }
         var safetyVotes = new int[n];
@@ -211,9 +214,9 @@ public static class EndgameRobust
                 s.MakeMove(new Move(inst, moves[i].Cell));
                 if (useExact)
                 {
-                    int reply = solver!.Value(aiPlayer);
+                    double reply = solver!.Value(aiPlayer);
                     exactScores[i].Add(reply);
-                    if (reply >= 0) safetyVotes[i]++;
+                    if (reply >= 0.0) safetyVotes[i]++;
                 }
                 else
                 {
@@ -244,14 +247,14 @@ public static class EndgameRobust
             double avg, worst;
             if (useExact)
             {
-                long sum = 0;
-                int min = int.MaxValue;
-                foreach (int v in exactScores[i])
+                double sum = 0.0;
+                double min = double.PositiveInfinity;
+                foreach (double v in exactScores[i])
                 {
                     sum += v;
                     if (v < min) min = v;
                 }
-                avg = (double)sum / count; // int / int true division
+                avg = sum / count;
                 worst = min;
             }
             else

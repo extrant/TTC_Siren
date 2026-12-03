@@ -49,19 +49,18 @@ public sealed class ExactEndgameSolver
     }
 
     /// <summary>
-    /// The exact value of the current position for <paramref name="aiPlayer"/>. The memo must have been bound with
-    /// <see cref="Bind"/> for the same AI side (and this state); otherwise <see cref="InvalidOperationException"/>
-    /// is thrown before anything is touched. On return the state is as before the call except for the documented
-    /// make/undo side effects (hand order, D-001; display edges, D-003).
+    /// The exact value of the current position for <paramref name="aiPlayer"/>. Under non-Chaos rules this is an exact
+    /// integer card difference (returned as a double); under Chaos (<see cref="GameState.IsChaosOnly"/>) this is the exact
+    /// Expectiminimax value averaging uniformly over each side's remaining hand cards and maximizing win/draw/loss outcome.
     /// </summary>
-    public int Value(int aiPlayer)
+    public double Value(int aiPlayer)
     {
         _memo.RequireContext(new SearchContext(_g, aiPlayer, EvalMode.ExactCardDifference));
         _ai = aiPlayer;
         int rootUndo = _g.UndoDepth;
         try
         {
-            return Node();
+            return _g.IsChaosOnly ? ChaosNode() : Node();
         }
         finally
         {
@@ -74,6 +73,60 @@ public sealed class ExactEndgameSolver
     {
         _g.CountCards(out int red, out int blue);
         return _ai == 0 ? red - blue : blue - red;
+    }
+
+    /// <summary>Terminal outcome score under Chaos: win (+10 + 0.1*diff) > draw (0) > loss (-10 + 0.1*diff).</summary>
+    private double ChaosScore()
+    {
+        int diff = Score();
+        return diff > 0 ? 10.0 + 0.1 * diff : diff < 0 ? -10.0 + 0.1 * diff : 0.0;
+    }
+
+    private double ChaosNode()
+    {
+        var g = _g;
+        Nodes++;
+        if (g.IsGameOver) return ChaosScore();
+
+        ulong key = g.ZobristHash;
+        if (_memo.TryGet(key, out var hit))
+        {
+            MemoHits++;
+            return hit.Score;
+        }
+
+        Span<byte> cards = stackalloc byte[GameState.HandCapacity];
+        Span<byte> cells = stackalloc byte[9];
+        int hc = g.GetSortedHandInstances(g.CurrentPlayer, cards);
+        int ec = g.GetEmptyCells(cells);
+        int depth = Math.Min(sbyte.MaxValue, ec);
+        if (hc == 0 || ec == 0)
+        {
+            double stuck = ChaosScore();
+            _memo.Store(key, depth, stuck, Bound.Exact, -1, 0);
+            return stuck;
+        }
+
+        bool maximizing = g.CurrentPlayer == _ai;
+        double total = 0.0;
+        for (int ci = 0; ci < hc; ci++)
+        {
+            byte inst = cards[ci];
+            double cardBest = maximizing ? double.NegativeInfinity : double.PositiveInfinity;
+            for (int ei = 0; ei < ec; ei++)
+            {
+                g.MakeMove(new Move(inst, cells[ei]));
+                MakeMoves++;
+                double v = ChaosNode();
+                g.UndoMove();
+                if (maximizing ? v > cardBest : v < cardBest) cardBest = v;
+            }
+            total += cardBest;
+        }
+
+        double expected = total / hc;
+        _memo.Store(key, depth, expected, Bound.Exact, -1, 0);
+        return expected;
     }
 
     private int Node()

@@ -424,17 +424,18 @@ def test_error_illegal_move(stub, corpus, python_solver, kind):
 
 def test_error_a_card_that_the_order_rule_forbids(stub, corpus, python_solver):
     entry = pick(corpus, 'rule:秩序', 'k:3', avoid=('full_board',))
-    request = entry['request']
-    # make every card unusable and let the stub choose slot 0 anyway
-    for item in request['myHand'] + request['oppHand']:
-        item['canUse'] = False
+    request = copy.deepcopy(entry['request'])
+    # under Order only slot 0 is currently playable; let the stub illegally choose slot 1
+    for hand_key in ('myHand', 'oppHand'):
+        for idx, item in enumerate(request[hand_key]):
+            item['canUse'] = (idx == 0)
     entry = dict(entry, request=request)
 
     def bad(payload):
         cur = payload['state']['cur']
         hand = payload['state']['hands'][cur]
         cell = next(i for i, c in enumerate(payload['state']['board']) if c is None)
-        return 200, ok_response({'slot': 0, 'row': cell // 3, 'col': cell % 3, 'cardId': -1 if hand[0][0] is None else hand[0][0]}, payload), 0
+        return 200, ok_response({'slot': 1, 'row': cell // 3, 'col': cell % 3, 'cardId': -1 if hand[1][0] is None else hand[1][0]}, payload), 0
     expect_engine_error(stub, corpus, python_solver, lambda s: setattr(s, 'solve', bad), 'illegal_move', entry=entry)
 
 

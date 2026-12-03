@@ -269,9 +269,12 @@ def exact_record(rng, db, index):
     occupancy = rng.choice([5, 6, 6, 7, 7, 8, 8, 9])  # occupancy 4 (five empty cells) costs seconds per record in Python
     state = build_endgame_position(rng, db, rules, occupancy, 0)
     rec = {'i': index, 'rules': rules, 'state': R.export_state(state), 'ai': []}
+    def enc_exact(v):
+        return hexf(v) if isinstance(v, float) else v
+
     for ai in (0, 1):
         value = S._solve_endgame_exact(state.copy(), ai, {})
-        item = {'ai': ai, 'value': value, 'moves': []}
+        item = {'ai': ai, 'value': enc_exact(value), 'moves': []}
         shared = {}
         for card, (r, c) in state.get_available_moves():
             slot = next(i for i, h in enumerate(state.current_player.hand) if h is card)
@@ -281,7 +284,7 @@ def exact_record(rng, db, index):
                 continue
             fresh = S._solve_endgame_exact(after.copy(), ai, {})
             with_shared = S._solve_endgame_exact(after, ai, shared)
-            item['moves'].append([slot * 9 + r * 3 + c, fresh, with_shared])
+            item['moves'].append([slot * 9 + r * 3 + c, enc_exact(fresh), enc_exact(with_shared)])
         item['shared_cache_entries'] = len(shared)
         rec['ai'].append(item)
     return rec

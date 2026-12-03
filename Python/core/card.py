@@ -25,6 +25,8 @@ class Card:
         
         # 同类强化/弱化修正值
         self.type_modifier = 0
+        # 稳定实例序号（由 GameState 按快照顺序分配，不受 undo 手牌重排影响）
+        self._order_idx = -1
 
     def __repr__(self):
         return f"Card(ID={self.card_id}, U={self.up}, R={self.right}, D={self.down}, L={self.left}, owner={self.owner}, type={self.card_type})"
@@ -151,6 +153,7 @@ class Card:
         new_card = Card(self.base_up, self.base_right, self.base_down, self.base_left, 
                        self.owner, self.card_id, self.card_type, self.can_use)
         new_card.type_modifier = self.type_modifier
+        new_card._order_idx = self._order_idx
         # 更新显示数值
         new_card.up = new_card.get_modified_value('up')
         new_card.right = new_card.get_modified_value('right')

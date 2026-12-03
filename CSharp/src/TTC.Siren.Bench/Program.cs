@@ -318,7 +318,7 @@ static void ExactBench(CardDb db, string[] args, Opts opts)
         long a0 = GC.GetAllocatedBytesForCurrentThread();
         long t0 = Stopwatch.GetTimestamp();
         solver.Bind(g.CurrentPlayer);
-        int value = solver.Value(g.CurrentPlayer);
+        int value = (int)solver.Value(g.CurrentPlayer);
         double sec = Stopwatch.GetElapsedTime(t0).TotalSeconds;
         long alloc = GC.GetAllocatedBytesForCurrentThread() - a0;
         // Nodes carries the make_move count; the node and memo-hit counts are printed from the last run below.

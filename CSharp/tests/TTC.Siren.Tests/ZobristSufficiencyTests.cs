@@ -106,7 +106,7 @@ public sealed class ZobristSufficiencyTests
                     {
                         int remaining = depth - ply;
                         bool maximizing = g.CurrentPlayer == ai;
-                        double value = Oracle.Brute(g, eval, remaining, maximizing, ai, aggressive, ref leaves);
+                        double value = Oracle.Brute(g, eval, remaining, maximizing, ai, aggressive, ref leaves, isRoot: ply == 0);
                         long bits = BitConverter.DoubleToInt64Bits(value);
                         ulong h = g.ZobristHash;
                         if (seen.TryGetValue(h, out long known))

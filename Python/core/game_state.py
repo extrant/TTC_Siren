@@ -29,6 +29,49 @@ class GameState:
         self.current_player_idx = current_player_idx  # 当前回合玩家索引（0或1）
         self.rules = rules if rules is not None else []  # 当前规则列表
         self.move_history = []  # 移动历史，用于undo
+        self.assign_canonical_order_indices()
+
+    def assign_canonical_order_indices(self) -> None:
+        """按棋盘行优先→红方手牌→蓝方手牌顺序分配稳定实例序号，与 C# GameState.FromSnapshot 对齐。"""
+        idx = 0
+        for r in range(3):
+            for c in range(3):
+                card = self.board.get_card(r, c)
+                if card is not None:
+                    card._order_idx = idx
+                    idx += 1
+        for p in self.players:
+            for card in p.hand:
+                card._order_idx = idx
+                idx += 1
+
+    def ensure_canonical_order_indices(self) -> None:
+        """若存在未分配或重复的稳定序号，按当前棋盘+手牌顺序统一分配一次，避免在迭代加深中因 undo_move 旋转手牌而覆写。"""
+        seen = set()
+        for r in range(3):
+            for c in range(3):
+                card = self.board.get_card(r, c)
+                if card is not None:
+                    oid = getattr(card, '_order_idx', -1)
+                    if oid < 0 or oid in seen:
+                        self.assign_canonical_order_indices()
+                        return
+                    seen.add(oid)
+        for p in self.players:
+            for card in p.hand:
+                oid = getattr(card, '_order_idx', -1)
+                if oid < 0 or oid in seen:
+                    self.assign_canonical_order_indices()
+                    return
+                seen.add(oid)
+
+    def is_chaos_only(self) -> bool:
+        """混乱生效且不含秩序时启用 Expectiminimax 随机抽牌期望搜索。"""
+        return ('混乱' in self.rules) and ('秩序' not in self.rules)
+
+    def get_sorted_hand_cards(self, player_idx: int) -> List[Card]:
+        """按稳定实例序号升序返回手牌，确保跨置换路径的浮点期望累加顺序一致。"""
+        return sorted(self.players[player_idx].hand, key=lambda c: getattr(c, '_order_idx', -1))
 
     @property
     def current_player(self) -> Player:
